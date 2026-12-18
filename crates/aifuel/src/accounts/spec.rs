@@ -264,49 +264,86 @@ impl Spec {
 
 fn read_claude(layout: &Layout) -> Result<Login, String> {
     check_claude_write(layout)?;
-    let credentials = read_claude_credentials(layout)?;
+    let credentials = read_claude_credentials(layout)?.ok_or_else(|| {
+        format!(
+            "could not read {}: No such file or directory (os error 2)",
+            layout.credentials.display()
+        )
+    })?;
     let account = read_json(&layout.identity)
         .ok()
         .and_then(|config| config.get("oauthAccount").cloned());
     claude_login(credentials, account, &layout.credentials)
 }
 
-/// The login bytes: the credential file, or on macOS the Keychain item
-/// `claude` keeps for the same config dir when no file exists.
-fn read_claude_credentials(layout: &Layout) -> Result<Vec<u8>, String> {
-    match std::fs::read(&layout.credentials) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => layout
-            .credentials
-            .parent()
-            .map(super::claude_keychain::read)
-            .transpose()?
-            .flatten()
-            .ok_or_else(|| format!("could not read {}: {error}", layout.credentials.display())),
-        Err(error) => Err(format!(
-            "could not read {}: {error}",
-            layout.credentials.display()
-        )),
+/// The login bytes. A Keychain item (macOS) wins over the file, because
+/// `claude` reads and refreshes the Keychain first, so the file may be stale.
+fn read_claude_credentials(layout: &Layout) -> Result<Option<Vec<u8>>, String> {
+    if let Some(bytes) = layout
+        .credentials
+        .parent()
+        .map(super::claude_keychain::read)
+        .transpose()?
+        .flatten()
+    {
+        return Ok(Some(bytes));
+    }
+    read_optional(&layout.credentials)
+}
+
+/// A credential write that failed. `uncertain` means a rollback also failed,
+/// so the stores may disagree and the caller must keep its journal.
+struct CredentialWriteError {
+    message: String,
+    uncertain: bool,
+}
+
+/// Write the login to the store `claude` uses: the Keychain item when one
+/// exists (macOS), and then no file, so no second or stale copy remains;
+/// otherwise the credential file.
+fn write_claude_credentials(layout: &Layout, bytes: &[u8]) -> Result<(), CredentialWriteError> {
+    let plain = |message: String| CredentialWriteError {
+        message,
+        uncertain: false,
+    };
+    let Some(dir) = layout.credentials.parent() else {
+        return write_private(&layout.credentials, bytes).map_err(plain);
+    };
+    let Some(previous) = super::claude_keychain::update_existing(dir, bytes).map_err(plain)? else {
+        return write_private(&layout.credentials, bytes).map_err(plain);
+    };
+    match std::fs::remove_file(&layout.credentials) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            let message = format!("could not remove {}: {error}", layout.credentials.display());
+            match super::claude_keychain::restore(dir, &previous) {
+                Ok(()) => Err(plain(message)),
+                Err(restore) => Err(CredentialWriteError {
+                    message: format!("{message}; could not restore the Keychain login: {restore}"),
+                    uncertain: true,
+                }),
+            }
+        }
     }
 }
 
-/// Write the credential file and, when `claude` keeps this login in the
-/// Keychain (macOS), the Keychain item too, so a switch is not ignored.
-fn write_claude_credentials(layout: &Layout, bytes: &[u8]) -> Result<(), String> {
-    let dir = layout.credentials.parent();
-    let previous = match dir {
-        Some(dir) => super::claude_keychain::update_existing(dir, bytes)?,
-        None => None,
-    };
-    write_private(&layout.credentials, bytes).map_err(|error| {
-        match (dir, previous) {
-            (Some(dir), Some(previous)) => match super::claude_keychain::restore(dir, &previous) {
-                Ok(()) => error,
-                Err(restore) => format!("{error}; could not restore the Keychain login: {restore}"),
-            },
-            _ => error,
-        }
-    })
+/// The login a repair sees: the Keychain item when one exists, else the
+/// credential file read through `read_file` (which refuses symlinks).
+fn read_repair_credentials(
+    layout: &Layout,
+    read_file: fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(bytes) = layout
+        .credentials
+        .parent()
+        .map(super::claude_keychain::read)
+        .transpose()?
+        .flatten()
+    {
+        return Ok(Some(bytes));
+    }
+    read_file(&layout.credentials)
 }
 
 fn claude_write_marker(layout: &Layout) -> PathBuf {
@@ -386,7 +423,7 @@ pub(super) fn repair_claude_write(layout: &Layout, choice: RepairChoice) -> Resu
         )
     })?;
     let current_identity = read_repair_file(&layout.identity)?;
-    let current_credentials = read_repair_file(&layout.credentials)?;
+    let current_credentials = read_repair_credentials(layout, read_repair_file)?;
     if (current_identity != journal.old_identity
         && current_identity.as_ref() != Some(&journal.new_identity))
         || (current_credentials != journal.old_credentials
@@ -450,9 +487,29 @@ pub(super) fn repair_claude_write(layout: &Layout, choice: RepairChoice) -> Resu
         }
     }
     install(&layout.identity, &current_identity, &identity)?;
-    install(&layout.credentials, &current_credentials, &credentials)?;
+    if current_credentials != credentials {
+        if read_repair_credentials(layout, read_repair_file)? != current_credentials {
+            return Err(format!(
+                "{} changed while repairing; journal preserved",
+                layout.credentials.display()
+            ));
+        }
+        match &credentials {
+            Some(bytes) => write_claude_credentials(layout, bytes).map_err(|e| e.message)?,
+            None => match std::fs::remove_file(&layout.credentials) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "could not remove {}: {error}; journal preserved",
+                        layout.credentials.display()
+                    ));
+                }
+            },
+        }
+    }
     if read_repair_file(&layout.identity)? != identity
-        || read_repair_file(&layout.credentials)? != credentials
+        || read_repair_credentials(layout, read_repair_file)? != credentials
     {
         return Err("Claude files changed while repairing; journal preserved".to_owned());
     }
@@ -512,7 +569,7 @@ pub fn claude_login(
 fn write_claude_login(layout: &Layout, login: &Login) -> Result<(), String> {
     check_claude_write(layout)?;
     if login.oauth_account.is_none() && !layout.identity.exists() {
-        return write_claude_credentials(layout, &login.credentials);
+        return write_claude_credentials(layout, &login.credentials).map_err(|e| e.message);
     }
     let previous = match std::fs::read(&layout.identity) {
         Ok(bytes) => Some(bytes),
@@ -541,7 +598,7 @@ fn write_claude_login(layout: &Layout, login: &Login) -> Result<(), String> {
     let marker = claude_write_marker(layout);
     let journal = ClaudeWriteJournal {
         old_identity: previous.clone(),
-        old_credentials: read_optional(&layout.credentials)?,
+        old_credentials: read_claude_credentials(layout)?,
         new_identity: bytes.clone(),
         new_credentials: login.credentials.clone(),
     };
@@ -551,7 +608,12 @@ fn write_claude_login(layout: &Layout, login: &Login) -> Result<(), String> {
         let _ = std::fs::remove_file(&marker);
         return Err(error);
     }
-    if let Err(error) = write_claude_credentials(layout, &login.credentials) {
+    if let Err(failure) = write_claude_credentials(layout, &login.credentials) {
+        if failure.uncertain {
+            // Keep the journal: `repair-claude` restores both stores.
+            return Err(failure.message);
+        }
+        let error = failure.message;
         let restore = match previous {
             Some(previous) => write_private(&layout.identity, &previous),
             None => std::fs::remove_file(&layout.identity).map_err(|error| error.to_string()),

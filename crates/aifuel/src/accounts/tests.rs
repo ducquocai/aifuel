@@ -641,3 +641,4 @@ fn switch_preserves_claude_credentials_if_metadata_is_invalid() {
 }
 
 mod recovery;
+mod keychain;

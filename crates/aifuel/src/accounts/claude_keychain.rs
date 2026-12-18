@@ -17,7 +17,11 @@ pub(super) fn service_name(dir: &Path, home_default: &Path) -> String {
         return BASE_SERVICE.to_owned();
     }
     let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
-    let suffix: String = digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+    let suffix: String = digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     format!("{BASE_SERVICE}-{suffix}")
 }
 
@@ -76,7 +80,7 @@ fn service_for(dir: &Path) -> String {
     service_name(dir, &home_default)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod imp {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -151,7 +155,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(test)))]
 mod imp {
     pub fn read(_: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
@@ -162,6 +166,35 @@ mod imp {
     pub fn delete(_: &str) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// Tests never touch the real Keychain: an in-memory map per thread.
+#[cfg(test)]
+mod imp {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static ITEMS: RefCell<HashMap<String, Vec<u8>>> = RefCell::new(HashMap::new());
+    }
+
+    pub fn read(service: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(ITEMS.with(|items| items.borrow().get(service).cloned()))
+    }
+    pub fn write(service: &str, data: &[u8]) -> Result<(), String> {
+        ITEMS.with(|items| items.borrow_mut().insert(service.to_owned(), data.to_vec()));
+        Ok(())
+    }
+    pub fn delete(service: &str) -> Result<(), String> {
+        ITEMS.with(|items| items.borrow_mut().remove(service));
+        Ok(())
+    }
+}
+
+/// Test helper: create the item a macOS `claude` login would have made.
+#[cfg(test)]
+pub(super) fn seed(dir: &Path, data: &[u8]) {
+    imp::write(&service_for(dir), data).unwrap();
 }
 
 #[cfg(test)]
@@ -182,12 +215,18 @@ mod tests {
         assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
         let again = service_name(Path::new("/x/profile"), Path::new("/Users/a/.claude"));
         assert_eq!(name, again);
-        assert_ne!(name, service_name(Path::new("/x/other"), Path::new("/Users/a/.claude")));
+        assert_ne!(
+            name,
+            service_name(Path::new("/x/other"), Path::new("/Users/a/.claude"))
+        );
     }
 
     #[test]
     fn add_command_keeps_the_secret_hex_and_quotes_names() {
         let line = add_command("svc \"q\"", "me", b"{}");
-        assert_eq!(line, "add-generic-password -U -s \"svc \\\"q\\\"\" -a \"me\" -X 7b7d\n");
+        assert_eq!(
+            line,
+            "add-generic-password -U -s \"svc \\\"q\\\"\" -a \"me\" -X 7b7d\n"
+        );
     }
 }
