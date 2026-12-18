@@ -264,12 +264,49 @@ impl Spec {
 
 fn read_claude(layout: &Layout) -> Result<Login, String> {
     check_claude_write(layout)?;
-    let credentials = std::fs::read(&layout.credentials)
-        .map_err(|error| format!("could not read {}: {error}", layout.credentials.display()))?;
+    let credentials = read_claude_credentials(layout)?;
     let account = read_json(&layout.identity)
         .ok()
         .and_then(|config| config.get("oauthAccount").cloned());
     claude_login(credentials, account, &layout.credentials)
+}
+
+/// The login bytes: the credential file, or on macOS the Keychain item
+/// `claude` keeps for the same config dir when no file exists.
+fn read_claude_credentials(layout: &Layout) -> Result<Vec<u8>, String> {
+    match std::fs::read(&layout.credentials) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => layout
+            .credentials
+            .parent()
+            .map(super::claude_keychain::read)
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| format!("could not read {}: {error}", layout.credentials.display())),
+        Err(error) => Err(format!(
+            "could not read {}: {error}",
+            layout.credentials.display()
+        )),
+    }
+}
+
+/// Write the credential file and, when `claude` keeps this login in the
+/// Keychain (macOS), the Keychain item too, so a switch is not ignored.
+fn write_claude_credentials(layout: &Layout, bytes: &[u8]) -> Result<(), String> {
+    let dir = layout.credentials.parent();
+    let previous = match dir {
+        Some(dir) => super::claude_keychain::update_existing(dir, bytes)?,
+        None => None,
+    };
+    write_private(&layout.credentials, bytes).map_err(|error| {
+        match (dir, previous) {
+            (Some(dir), Some(previous)) => match super::claude_keychain::restore(dir, &previous) {
+                Ok(()) => error,
+                Err(restore) => format!("{error}; could not restore the Keychain login: {restore}"),
+            },
+            _ => error,
+        }
+    })
 }
 
 fn claude_write_marker(layout: &Layout) -> PathBuf {
@@ -475,7 +512,7 @@ pub fn claude_login(
 fn write_claude_login(layout: &Layout, login: &Login) -> Result<(), String> {
     check_claude_write(layout)?;
     if login.oauth_account.is_none() && !layout.identity.exists() {
-        return write_private(&layout.credentials, &login.credentials);
+        return write_claude_credentials(layout, &login.credentials);
     }
     let previous = match std::fs::read(&layout.identity) {
         Ok(bytes) => Some(bytes),
@@ -514,7 +551,7 @@ fn write_claude_login(layout: &Layout, login: &Login) -> Result<(), String> {
         let _ = std::fs::remove_file(&marker);
         return Err(error);
     }
-    if let Err(error) = write_private(&layout.credentials, &login.credentials) {
+    if let Err(error) = write_claude_credentials(layout, &login.credentials) {
         let restore = match previous {
             Some(previous) => write_private(&layout.identity, &previous),
             None => std::fs::remove_file(&layout.identity).map_err(|error| error.to_string()),

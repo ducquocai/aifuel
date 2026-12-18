@@ -5,6 +5,7 @@
 pub mod api;
 mod auto;
 pub mod cli;
+mod claude_keychain;
 #[cfg(target_os = "linux")]
 mod codex_daemon;
 mod copilot;

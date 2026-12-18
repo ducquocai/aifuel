@@ -201,6 +201,8 @@ pub fn login_new(
         let _lock = store.lock()?;
         store.add_login(provider, &login, id)
     })();
+    // On macOS the login lands in a Keychain item named after this dir.
+    let _ = super::claude_keychain::delete(&pending);
     let _ = std::fs::remove_dir_all(&pending);
     outcome
 }
